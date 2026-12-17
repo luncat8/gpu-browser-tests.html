@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebGPU smoke · gpu-browser-tests</title>
+<!-- webgpu-smoke.html - the demo harness page. Copy this file (and harness/) into a new
+     project and replace the demo shaders + suites with the project's own checks.
+     file:// works (classic scripts, no fetch); serve with run_webgpu-smoke.py for fine
+     performance.now() resolution (COOP/COEP) and the Send-log evidence endpoint.
+     ?run=device|render|compute|timing|all (default all), ?autorun=0 to only arm the page. -->
+<style>
+body { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #10141d; color: #cdd6e4; margin: 16px; }
+h1 { font-size: 15px; margin: 0 0 4px; color: #e6eefc; }
+p.sub { color: #9fb0c0; max-width: 92ch; margin: 0 0 10px; }
+.ctl { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 10px 0; }
+button { background: #1d6fe0; color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; font: 600 12px/1.3 ui-monospace, monospace; cursor: pointer; }
+button:disabled { background: #34414f; color: #8b9bb0; cursor: default; }
+button.sec { background: #243041; }
+#status { display: none; margin: 8px 0; padding: 6px 10px; border: 1px solid #3a4a61; border-radius: 6px; background: #131c29; color: #ffd479; font-weight: 600; }
+#summary-banner { margin: 8px 0; padding: 8px 12px; border-radius: 6px; border: 1px solid #263043; background: #111824; font-weight: 600; }
+#summary-banner.pass { border-color: #2c6e49; color: #7fd6a4; }
+#summary-banner.fail { border-color: #8c2f39; color: #f08080; }
+#filmstrip { display: flex; gap: 10px; flex-wrap: wrap; margin: 10px 0; }
+.thumb-card { background: #0b0e15; border: 1px solid #263043; border-radius: 6px; padding: 6px; width: 192px; }
+.thumb-card canvas { display: block; width: 192px; height: 192px; background: #020308; border-radius: 3px; image-rendering: pixelated; }
+.thumb-title { font-weight: 600; font-size: 11px; color: #dce6f7; margin-top: 4px; }
+.thumb-meta { font-size: 11px; color: #9fb0c0; line-height: 1.35; white-space: pre-wrap; }
+pre#out { white-space: pre-wrap; word-break: break-word; background: #0b0e15; border: 1px solid #263043; border-radius: 6px; padding: 10px; max-height: 55vh; overflow: auto; margin: 10px 0; }
+code { background: #151d28; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>WebGPU smoke · gpu-browser-tests</h1>
+<p class="sub">Demo harness page: real WebGPU device, shader compilation, offscreen render with
+GPU pixel readback, a compute readback oracle, determinism (two runs, zero diff), and the timer
+quantum. Replace the demo shaders and suites with your project's checks — the harness (log,
+banner, filmstrip, Copy/Save/Send, <code>?run=</code>) stays.</p>
+<div class="ctl" id="controls"></div>
+<div class="ctl">
+	<button id="copy" class="sec" type="button">Copy log</button>
+	<button id="save" class="sec" type="button">Save log</button>
+	<button id="shots" class="sec" type="button">Save screenshots</button>
+	<button id="send" class="sec" type="button" hidden>Send log</button>
+</div>
+<div id="status"></div>
+<div id="summary-banner">Ready — select a suite above or wait for auto-run.</div>
+<div id="filmstrip"></div>
+<pre id="out">booting…</pre>
+
+<script src="harness/env.js"></script>
+<script src="harness/clipboard.js"></script>
+<script src="harness/harness.js"></script>
+<script src="harness/webgpu.js"></script>
+<script>
+'use strict';
+(function () {
+	var RENDER_WGSL = /* wgsl */`
+		@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+			var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+			return vec4f(p[i], 0.0, 1.0);
+		}
+		@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+			let d = length(pos.xy / vec2f(32.0) - vec2f(1.0));
+			let glow = clamp(1.0 - d, 0.0, 1.0);
+			return vec4f(vec3f(0.1 + 0.9 * glow, 0.2 + 0.6 * glow, 0.9), 1.0);
+		}
+	`;
+	var COMPUTE_WGSL = /* wgsl */`
+		@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+		@compute @workgroup_size(64) fn cs(@builtin(global_invocation_id) gid: vec3u) {
+			let i = gid.x;
+			if (i < arrayLength(&data)) {
+				data[i] = (i * 2654435761u) % 251u;
+			}
+		}
+	`;
+	var W = 64, H = 64, N = 256;
+
+	var session = null; // { adapter, device, format, fallback, tsQuery }
+	async function ensureDevice(ctx) {
+		if (session) return session;
+		var init = await WebGPUHarness.initDevice({ timestampQuery: true });
+		BrowserTest.hookDevice(init.device);
+		session = init;
+		ctx.note('boot', Env.captureLine(init.adapter, init.fallback));
+		if (init.fallback) {
+			ctx.note('boot', 'software adapter - numbers are relative-only, not a hardware verdict');
+		}
+		return session;
+	}
+
+	async function suiteDevice(ctx) {
+		var s = await ensureDevice(ctx);
+		ctx.check('device', 'adapter acquired', !!s.adapter, Env.gpu(s.adapter, s.fallback));
+		ctx.check('device', 'device acquired', !!s.device, 'timestamp-query ' + (s.tsQuery ? 'yes' : 'no'));
+		var render = await WebGPUHarness.compileCheck(s.device, RENDER_WGSL, 'demo-render');
+		ctx.check('device', 'render shader compiles', render.ok, render.messages.join(' | ') || 'clean');
+		var compute = await WebGPUHarness.compileCheck(s.device, COMPUTE_WGSL, 'demo-compute');
+		ctx.check('device', 'compute shader compiles', compute.ok, compute.messages.join(' | ') || 'clean');
+	}
+
+	async function renderOnce(s, target, timestampWrites) {
+		var pipeline = s.device.createRenderPipeline({
+			layout: 'auto',
+			vertex: { module: s.device.createShaderModule({ code: RENDER_WGSL }), entryPoint: 'vs' },
+			fragment: { module: s.device.createShaderModule({ code: RENDER_WGSL }), entryPoint: 'fs', targets: [{ format: s.format }] }
+		});
+		var encoder = s.device.createCommandEncoder();
+		var passDesc = {
+			colorAttachments: [{
+				view: target.view,
+				clearValue: { r: 0.01, g: 0.02, b: 0.03, a: 1 },
+				loadOp: 'clear', storeOp: 'store'
+			}]
+		};
+		if (timestampWrites) passDesc.timestampWrites = timestampWrites;
+		var pass = encoder.beginRenderPass(passDesc);
+		pass.setPipeline(pipeline);
+		pass.draw(3);
+		pass.end();
+		s.device.queue.submit([encoder.finish()]);
+		await s.device.queue.onSubmittedWorkDone();
+		return target.readPixels();
+	}
+
+	async function suiteRender(ctx) {
+		var s = await ensureDevice(ctx);
+		var target = WebGPUHarness.createOffscreenTarget(s.device, s.format, W, H);
+		var gpuTimer = null;
+		try { gpuTimer = WebGPUHarness.createTimestampTimer(s.device); }
+		catch (err) { ctx.note('timing', 'GPU timestamp-query setup failed: ' + err.message); }
+		try {
+			var wallStart = performance.now();
+			var first = await renderOnce(s, target, gpuTimer && gpuTimer.writes);
+			ctx.note('timing', 'render CPU submit + queue wait + readback: '
+				+ (performance.now() - wallStart).toFixed(3) + ' ms (includes driver and readback overhead)');
+			if (gpuTimer) {
+				try {
+					ctx.note('timing', 'render GPU timestamp-query: ' + (await gpuTimer.resolveMs()).toFixed(6) + ' ms');
+				} catch (err) {
+					ctx.note('timing', 'GPU timestamp-query unavailable for this pass: ' + err.message);
+				}
+			} else {
+				ctx.note('timing', 'GPU timestamp-query unavailable (optional feature not enabled)');
+			}
+			ctx.check('render', 'offscreen readback returned pixels', !!first, first ? (W + 'x' + H) : 'null');
+			if (!first) return;
+			var px = BrowserTest.analyzePixels(first.rgba, W, H);
+			ctx.check('render', 'frame is lit', px.litPixels > 0 && px.nonFinite === 0,
+				'litPx ' + px.litPixels + ' · luma ' + px.totalLuma.toFixed(0) + ' · nonFinite ' + px.nonFinite);
+			var center = (Math.floor(H / 2) * W + Math.floor(W / 2)) * 4;
+			var centerBright = first.rgba[center] + first.rgba[center + 1] + first.rgba[center + 2];
+			ctx.check('render', 'centre is bright', centerBright > 300, 'rgb sum ' + centerBright);
+			var second = await renderOnce(s, target);
+			var diff = BrowserTest.diffPixels(first.rgba, second.rgba);
+			ctx.check('render', 'two runs bit-identical', diff.diffPx === 0, 'diffPx ' + diff.diffPx);
+			ctx.thumbnails.push({
+				label: 'render 64x64', rgba: first.rgba, width: W, height: H,
+				meta: 'litPx ' + px.litPixels + '\nluma ' + px.totalLuma.toFixed(0)
+			});
+		} finally {
+			if (gpuTimer) gpuTimer.dispose();
+			target.dispose();
+		}
+	}
+
+	async function suiteCompute(ctx) {
+		var s = await ensureDevice(ctx);
+		var storage = s.device.createBuffer({
+			size: N * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, label: 'demo-compute-out'
+		});
+		var staging = s.device.createBuffer({
+			size: N * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ, label: 'demo-compute-staging'
+		});
+		var pipeline = s.device.createComputePipeline({
+			layout: 'auto',
+			compute: { module: s.device.createShaderModule({ code: COMPUTE_WGSL }), entryPoint: 'cs' }
+		});
+		var bindGroup = s.device.createBindGroup({
+			layout: pipeline.getBindGroupLayout(0),
+			entries: [{ binding: 0, resource: { buffer: storage } }]
+		});
+		var encoder = s.device.createCommandEncoder();
+		var pass = encoder.beginComputePass();
+		pass.setPipeline(pipeline);
+		pass.setBindGroup(0, bindGroup);
+		pass.dispatchWorkgroups(Math.ceil(N / 64));
+		pass.end();
+		encoder.copyBufferToBuffer(storage, 0, staging, 0, N * 4);
+		s.device.queue.submit([encoder.finish()]);
+		await s.device.queue.onSubmittedWorkDone();
+		await staging.mapAsync(GPUMapMode.READ);
+		var got = new Uint32Array(staging.getMappedRange().slice(0));
+		staging.unmap();
+		var bad = 0, firstBad = -1;
+		for (var i = 0; i < N; i++) {
+			var want = (i * 2654435761 >>> 0) % 251;
+			if (got[i] !== want) { bad++; if (firstBad < 0) firstBad = i; }
+		}
+		ctx.check('compute', 'readback matches CPU oracle exactly', bad === 0,
+			bad === 0 ? (N + ' values') : (bad + ' wrong, first at ' + firstBad));
+		storage.destroy();
+		staging.destroy();
+	}
+
+	async function suiteTiming(ctx) {
+		ctx.note('timing', BrowserTest.isolationLine());
+		var gaps = [];
+		await new Promise(function (resolve) {
+			var last = performance.now();
+			var frames = 0;
+			function tick(now) {
+				gaps.push(now - last);
+				last = now;
+				if (++frames < 30) requestAnimationFrame(tick);
+				else resolve();
+			}
+			requestAnimationFrame(tick);
+		});
+		gaps.sort(function (a, b) { return a - b; });
+		var median = gaps[Math.floor(gaps.length / 2)];
+		var max = gaps[gaps.length - 1];
+		ctx.note('timing', 'rAF gaps over 30 frames: median ' + median.toFixed(2) + ' ms · max ' + max.toFixed(2) + ' ms (informational, not a gate)');
+		ctx.check('timing', 'rAF gaps finite', gaps.every(isFinite), 'n=' + gaps.length);
+	}
+
+	async function run(kind, ctx) {
+		ctx.onProgress('starting');
+		if (kind === 'device') { await suiteDevice(ctx); return; }
+		if (kind === 'render') { await suiteRender(ctx); return; }
+		if (kind === 'compute') { await suiteCompute(ctx); return; }
+		if (kind === 'timing') { await suiteTiming(ctx); return; }
+		ctx.onProgress('device');
+		await suiteDevice(ctx);
+		ctx.onProgress('render');
+		await suiteRender(ctx);
+		ctx.onProgress('compute');
+		await suiteCompute(ctx);
+		ctx.onProgress('timing');
+		await suiteTiming(ctx);
+	}
+
+	window.__envLine = function () {
+		return Env.line() + (session ? ' · ' + Env.captureLine(session.adapter, session.fallback) : '');
+	};
+
+	BrowserTest.mount({
+		suites: [
+			{ id: 'all', label: 'Run all checks', desc: 'device + render + compute + timing' },
+			{ id: 'device', label: 'Run device', desc: 'adapter, device, shader compilation' },
+			{ id: 'render', label: 'Run render', desc: 'offscreen render, readback, determinism' },
+			{ id: 'compute', label: 'Run compute', desc: 'compute readback vs CPU oracle' },
+			{ id: 'timing', label: 'Run timing', desc: 'timer quantum + rAF gaps' }
+		],
+		run: run,
+		controls: 'controls', out: 'out', status: 'status', banner: 'summary-banner', filmstrip: 'filmstrip',
+		copyBtn: 'copy', saveBtn: 'save', sendBtn: 'send', screenshotFramesBtn: 'shots',
+		logPrefix: 'webgpu-smoke'
+	});
+})();
+</script>
+</body>
+</html>
