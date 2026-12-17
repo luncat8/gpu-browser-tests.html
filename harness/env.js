@@ -1,23 +1,31 @@
 /* env.js - the one-line environment header every capture carries.
    A log's first line has to say which machine produced the numbers, but a full UA string plus
    the adapter's description is ~200 characters of model names no comparison ever reads. What a
-   reader diffs is the minute the run started (seconds are noise), the browser at its major
-   version, the OS with the CPU architecture, and the GPU as a type plus one vendor word.
+   reader needs is the local time the run started, the browser at its major version, the OS with
+   the CPU architecture, and the GPU as a type plus one vendor word.
    Classic script for the pages; module.exports guarded so node can require it.
    Generalized from planet-geotectonics js/env.js + galaxy-flythrough src/core/gpu-smoke.js
    (the node fallbacks). */
 var Env = {
 	pad: function (n) { return n < 10 ? '0' + n : String(n); },
-	// '2026-09-15 01:34'
+	// '01:48:03.516' - compact local wall-clock time for the in-file environment header.
 	stamp: function (date) {
 		date = date || new Date();
-		return date.getFullYear() + '-' + Env.pad(date.getMonth() + 1) + '-' + Env.pad(date.getDate())
-			+ ' ' + Env.pad(date.getHours()) + ':' + Env.pad(date.getMinutes());
+		var millis = String(date.getMilliseconds());
+		while (millis.length < 3) millis = '0' + millis;
+		return Env.pad(date.getHours()) + ':' + Env.pad(date.getMinutes()) + ':'
+			+ Env.pad(date.getSeconds()) + '.' + millis;
 	},
-	// '2026-09-15-01-34' - the same stamp where a filename cannot take ':' or ' '
+	// '2026-12-17-01-51-28' - sortable local date/time stamp safe for filenames.
 	fileStamp: function (date) {
-		return Env.stamp(date).replace(' ', '-').replace(':', '-');
+		date = date || new Date();
+		return date.getFullYear() + '-' + Env.pad(date.getMonth() + 1) + '-' + Env.pad(date.getDate())
+			+ '-' + Env.pad(date.getHours()) + '-' + Env.pad(date.getMinutes()) + '-' + Env.pad(date.getSeconds());
 	},
+	browserLabel: function (name) {
+		return name.charAt(0).toUpperCase() + name.slice(1);
+	},
+
 	ua: function () { return (typeof navigator !== 'undefined' && navigator.userAgent) || ''; },
 	// Order matters: Edge and Opera carry "Chrome/" too, and Safari carries neither "Chrome/"
 	// nor "Firefox/" - its version is the "Version/<n>" token.
@@ -27,10 +35,10 @@ var Env = {
 		ua = ua !== undefined ? String(ua) : Env.ua();
 		for (var i = 0; i < Env.BROWSERS.length; i++) {
 			var hit = Env.BROWSERS[i][0].exec(ua);
-			if (hit) return Env.BROWSERS[i][1] + ' ' + hit[1];
+			if (hit) return Env.browserLabel(Env.BROWSERS[i][1]) + ' ' + hit[1];
 		}
 		if (typeof process !== 'undefined' && process.versions && process.versions.node) {
-			return 'node ' + process.versions.node.split('.')[0];
+			return 'Node ' + process.versions.node.split('.')[0];
 		}
 		return 'unknown';
 	},

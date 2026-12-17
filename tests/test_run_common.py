@@ -39,6 +39,7 @@ class RunnerHelpersTest(unittest.TestCase):
             }, logs, base)
             log_path = base / result["file"]
             frame_dir = base / result["framesDir"]
+            self.assertRegex(log_path.name, r"^visual-test-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}\.log$")
             self.assertTrue(log_path.is_file())
             self.assertTrue(log_path.read_text(encoding="utf-8").endswith("[result] PASS\n"))
             self.assertEqual(result["frameCount"], 1)

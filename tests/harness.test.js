@@ -8,9 +8,13 @@ const WebGPUHarness = require('../harness/webgpu.js');
 const WebGLHarness = require('../harness/webgl.js');
 const LogFile = require('../harness/log-file.js');
 
-test('environment header names browser major, OS/arch, and GPU class without adapter model', () => {
-  assert.equal(Env.browser('Mozilla/5.0 Chrome/123.4.5.6 Safari/537.36 Edg/123.4'), 'edge 123');
-  assert.equal(Env.browser('Mozilla/5.0 Firefox/141.0'), 'firefox 141');
+test('environment header uses compact local time, readable browser major, OS/arch, and GPU class', () => {
+  const stamp = Env.stamp(new Date(2026, 11, 17, 1, 48, 3, 516));
+  assert.equal(stamp, '01:48:03.516');
+  assert.equal(Env.fileStamp(new Date(2026, 11, 17, 1, 51, 28, 0)), '2026-12-17-01-51-28');
+  assert.equal(Env.browser('Mozilla/5.0 Chrome/123.4.5.6 Safari/537.36 Edg/123.4'), 'Edge 123');
+  assert.equal(Env.browser('Mozilla/5.0 Chrome/123.4.5.6 Safari/537.36'), 'Chrome 123');
+  assert.equal(Env.browser('Mozilla/5.0 Firefox/141.0'), 'Firefox 141');
   assert.equal(Env.platform('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/123'), 'win x86_64');
   assert.equal(Env.platform('Mozilla/5.0 (X11; Linux aarch64) Chrome/123'), 'linux arm64');
   assert.equal(Env.gpu({ info: { vendor: 'NVIDIA Corporation', device: 'Sensitive model string' } }), 'hardware nvidia');
